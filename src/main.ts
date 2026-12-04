@@ -27,6 +27,14 @@ if (args.action === "version") {
   process.exit(0);
 }
 
+if (args.action === "bots") {
+  if (!process.stdout.isTTY || !process.stdin.isTTY) fail("bots need a terminal");
+  const { runBots } = await import("./bots/ui");
+  await runBots();
+  // The interface keeps running; it exits from its own quit.
+  await new Promise(() => {});
+}
+
 const cwd = process.cwd();
 let prompt = args.prompt;
 

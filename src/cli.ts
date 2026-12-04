@@ -3,6 +3,7 @@ import { VERSION } from "./version";
 export const HELP = `btr ${VERSION} — a terminal interface for GitHub Copilot and other ACP agents
 
 Usage: btr [options] [prompt]
+       btr bots               Chat with a set of bots, each with its own instructions
 
   With no options, opens the interface in the current directory. A prompt
   given on the command line is sent as the first message.
@@ -24,7 +25,7 @@ Environment:
 
 export type Args = {
   /** What to do: run (the interface, or print mode), or show help or the version. */
-  action: "run" | "help" | "version";
+  action: "run" | "help" | "version" | "bots";
   print: boolean;
   continueLast: boolean;
   allowAll: boolean;
@@ -68,6 +69,8 @@ export function parseArgs(argv: string[]): Args {
     } else if (a.startsWith("-") && a !== "-") throw new UsageError(`unknown option ${a}`);
     else words.push(a);
   }
+  // "btr bots" on its own opens the bots; with more words it is a prompt like any other.
+  if (words.length === 1 && words[0] === "bots" && !o.print) return { ...o, action: "bots" };
   o.prompt = words.join(" ");
   return o;
 }
