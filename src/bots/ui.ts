@@ -6,18 +6,23 @@ import {
   ScrollBoxRenderable,
   TextRenderable,
   TextareaRenderable,
+  type TextChunk,
   bg,
   bold,
   createCliRenderer,
   fg,
 } from "@opentui/core";
+import { homedir } from "node:os";
+import { errorText } from "../core/format";
 import { Look } from "../tui/look";
 import { loadSettings } from "../tui/settings";
 import { glowBullets, glowHooks } from "../ui/glow";
+import { Menus } from "../ui/menu";
 import { blend, clearChildren, sectionTitle, styled } from "../ui/text";
+import { type Knowledge, describeKnowledge, loadKnowledge } from "./knowledge";
 import { BotRunner } from "./runner";
-import { BIG_H, BIG_W, MINI_W, bigAvatar, miniAvatar } from "./sprite";
-import { type Bot, type BotMessage, botsDir, loadBots, preview, saveBot, shortTime, sortBots } from "./store";
+import { MINI_W, miniAvatar } from "./sprite";
+import { type Bot, type BotMessage, knowledgeDir, loadBots, preview, saveBot, sectionOf, shortTime, sortBots } from "./store";
 
 export type BotsOptions = {
   /** A renderer to draw into instead of the terminal (tests). */
@@ -25,12 +30,17 @@ export type BotsOptions = {
 };
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-/** A grid cell: the avatar and two columns of room. */
-const CELL_W = BIG_W + 2;
+
+/** A path with the home folder written as ~. */
+const tilde = (p: string) => (p.startsWith(homedir()) ? "~" + p.slice(homedir().length) : p);
 
 /**
- * `btr bots`: a sidebar of bots on the left, the open bot's conversation on the right.
- * Each bot is its own agent session with its own instructions (see store.ts and runner.ts).
+ * `btr bots`: a list of domain bots on the left, the open bot's conversation on the right.
+ * Each bot is its own agent session with its own instructions, knowledge files and model
+ * (see store.ts, knowledge.ts and runner.ts).
+ *
+ * Switching is meant to be quick from anywhere: alt+1…9 opens a bot by its number,
+ * ctrl+k searches them, and the list takes the arrows after esc.
  */
 export async function runBots(opts: BotsOptions = {}) {
   const settings = await loadSettings();
@@ -40,30 +50,37 @@ export async function runBots(opts: BotsOptions = {}) {
   const surface = () => look.surface();
 
   let bots = sortBots(await loadBots());
-  /** The sidebar's cursor, as an index into `bots`. */
+  /** The list's cursor, as an index into `bots`. */
   let cursor = 0;
   let open: Bot = bots[0]!;
   let focus: "side" | "composer" = "composer";
   const activity = new Map<string, string>();
+  /** Knowledge as found on disk, for the status line; the runner has what a session was given. */
+  const onDisk = new Map<string, Knowledge>();
   let frame = 0;
+  /** Set on quit: replies and file reads that finish later draw nothing. */
+  let closed = false;
   let lastCtrlC = 0;
   let flashText = "";
+  let flashTone: "dim" | "error" = "dim";
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
 
   // ---- layout -------------------------------------------------------------------------
 
   const text = (extra: Record<string, unknown> = {}) => new TextRenderable(renderer, { content: "", flexShrink: 0, ...extra });
+  const line = (extra: Record<string, unknown> = {}) => text({ wrapMode: "none", truncate: true, ...extra });
 
   const root = new BoxRenderable(renderer, { flexDirection: "row", width: "100%", height: "100%", backgroundColor: settings.background ? th().bg : "transparent" });
   renderer.root.add(root);
 
-  const side = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0, width: 40, border: ["right"], paddingLeft: 2, paddingRight: 1, paddingTop: 1 });
-  const sideHead = new BoxRenderable(renderer, { flexDirection: "row", flexShrink: 0, marginBottom: 1 });
+  const side = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0, width: 36, border: ["right"], paddingLeft: 1, paddingRight: 1, paddingTop: 1 });
+  const sideHead = new BoxRenderable(renderer, { flexDirection: "row", flexShrink: 0, paddingLeft: 1 });
   const sideTitle = text({ flexGrow: 1 });
   const sideUnread = text();
   sideHead.add(sideTitle);
   sideHead.add(sideUnread);
-  const grid = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0, gap: 1 });
+  const search = line({ marginTop: 1, paddingLeft: 1 });
+  search.onMouseDown = () => void openSwitcher();
   const listScroll = new ScrollBoxRenderable(renderer, {
     flexGrow: 1,
     flexShrink: 1,
@@ -73,22 +90,25 @@ export async function runBots(opts: BotsOptions = {}) {
   });
   const list = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0 });
   listScroll.add(list);
-  const sideFoot = text({ wrapMode: "none", truncate: true, paddingBottom: 1 });
-  for (const n of [sideHead, grid, listScroll, sideFoot]) side.add(n);
+  const sideFoot = text({ paddingLeft: 1, paddingBottom: 1, wrapMode: "word" });
+  for (const n of [sideHead, search, listScroll, sideFoot]) side.add(n);
   root.add(side);
 
   const main = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1, flexShrink: 1, paddingX: 2, paddingTop: 1 });
   root.add(main);
-  const header = new BoxRenderable(renderer, { flexDirection: "row", flexShrink: 0, paddingX: 1 });
-  const headerAvatar = text({ width: BIG_W, height: BIG_H, wrapMode: "none" });
-  const headerInfo = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1, marginLeft: 3, justifyContent: "center" });
-  const headerName = text();
-  const headerAbout = text({ wrapMode: "word" });
-  const headerStatus = text({ marginTop: 1, wrapMode: "none", truncate: true });
-  for (const n of [headerName, headerAbout, headerStatus]) headerInfo.add(n);
+  const header = new BoxRenderable(renderer, { flexDirection: "row", flexShrink: 0, paddingLeft: 1 });
+  const headerAvatar = text({ width: MINI_W, height: 2, wrapMode: "none" });
+  const headerInfo = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1, flexShrink: 1, marginLeft: 2 });
+  const headerName = line();
+  const headerAbout = line();
+  headerInfo.add(headerName);
+  headerInfo.add(headerAbout);
+  const headerModel = line({ marginLeft: 2 });
+  headerModel.onMouseDown = () => void pickModel();
   header.add(headerAvatar);
   header.add(headerInfo);
-  const rule = text({ marginTop: 1, wrapMode: "none" });
+  header.add(headerModel);
+  const rule = line({ marginTop: 1 });
   const scroll = new ScrollBoxRenderable(renderer, {
     flexGrow: 1,
     flexShrink: 1,
@@ -100,8 +120,8 @@ export async function runBots(opts: BotsOptions = {}) {
   });
   const messages = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0, gap: 1, paddingTop: 1, paddingBottom: 1 });
   scroll.add(messages);
-  const working = text({ paddingX: 1, wrapMode: "none", truncate: true, visible: false });
-  const jump = text({ alignSelf: "center", wrapMode: "none", visible: false });
+  const working = line({ paddingX: 1, visible: false });
+  const jump = line({ alignSelf: "center", visible: false });
   jump.onMouseDown = () => scroll.scrollTo(Infinity);
   const composer = new BoxRenderable(renderer, {
     flexDirection: "row",
@@ -109,7 +129,6 @@ export async function runBots(opts: BotsOptions = {}) {
     border: true,
     borderStyle: "rounded",
     paddingX: 1,
-    bottomTitle: " enter send · ^j new line ",
     bottomTitleAlignment: "right",
   });
   const input = new TextareaRenderable(renderer, {
@@ -129,65 +148,52 @@ export async function runBots(opts: BotsOptions = {}) {
     ],
   });
   composer.add(input);
-  const flash = text({ paddingX: 1, wrapMode: "none", truncate: true, paddingBottom: 1 });
-  for (const n of [header, rule, scroll, working, jump, composer, flash]) main.add(n);
+  // The open bot's model, knowledge, session and tools, or a passing message.
+  const status = line({ paddingX: 1, paddingBottom: 1 });
+  for (const n of [header, rule, scroll, working, jump, composer, status]) main.add(n);
 
-  // ---- the sidebar --------------------------------------------------------------------
+  const menus = new Menus(
+    renderer,
+    () => ({ ...th(), bg: surface() }),
+    (shown) => {
+      if (shown) input.blur();
+      else if (focus === "composer") input.focus();
+    },
+    () => settings.background,
+  );
 
-  const innerSideWidth = () => Math.max(10, (side.width || 40) - 3 - 1);
+  // ---- the bot list -------------------------------------------------------------------
+
+  const innerSideWidth = () => Math.max(10, (side.width || 36) - 3);
+  const hint = (k: string, d: string): TextChunk[] => [fg(th().fgSubtle)(k), fg(th().fgDim)(` ${d}`)];
+  const sep = () => fg(th().fgGutter)("  ");
 
   function sizeSide() {
-    const w = renderer.width;
-    side.width = Math.max(30, Math.min(58, Math.floor(w * 0.34)));
+    side.width = Math.max(28, Math.min(46, Math.floor(renderer.width * 0.28)));
   }
 
   function drawSide() {
     const t = th();
     const width = innerSideWidth();
     const unread = bots.reduce((n, b) => n + b.unread, 0);
-    sideTitle.content = styled(bold(fg(t.fg)("btr bots")));
-    sideUnread.content = styled(fg(unread ? t.fgSubtle : t.fgDim)(unread ? `${unread} unread` : "all read"));
-
-    clearChildren(grid);
-    const starred = bots.filter((b) => b.starred);
-    const cols = Math.max(1, Math.floor((width + 2) / CELL_W));
-    for (let i = 0; i < starred.length; i += cols) {
-      const row = new BoxRenderable(renderer, { flexDirection: "row", flexShrink: 0 });
-      for (const b of starred.slice(i, i + cols)) row.add(gridCell(b));
-      grid.add(row);
-    }
-    grid.visible = starred.length > 0;
+    sideTitle.content = styled(bold(fg(t.fg)("Bots")), fg(t.fgDim)(`  ${bots.length}`));
+    sideUnread.content = unread ? styled(fg(t.info)(`${unread} unread`)) : "";
+    search.content = styled(fg(t.fgDim)("⌕ "), fg(t.fgMuted)("Jump to a bot"), fg(t.fgDim)(" ".repeat(Math.max(1, width - 21))), fg(t.fgSubtle)("^k"));
 
     clearChildren(list);
-    let group = "";
+    let section = "";
     bots.forEach((b, i) => {
-      if (b.group !== group) {
-        group = b.group;
-        list.add(text({ content: styled(...sectionTitle(t, group.toUpperCase(), width)), marginTop: list.getChildren().length ? 1 : 0, wrapMode: "none" }));
+      if (sectionOf(b) !== section) {
+        section = sectionOf(b);
+        list.add(line({ content: styled(...sectionTitle(t, section.toUpperCase(), width - 1)), marginTop: i ? 1 : 0, paddingLeft: 1 }));
       }
       list.add(listRow(b, i, width));
     });
 
-    const hint = (k: string, d: string) => [fg(t.fgSubtle)(k), fg(t.fgDim)(` ${d}`)];
-    const sep = fg(t.fgGutter)(" · ");
     sideFoot.content =
       focus === "side"
-        ? styled(...hint("↑↓", "pick"), sep, ...hint("enter", "open"), sep, ...hint("s", "star"), sep, ...hint("tab", "chat"))
-        : styled(...hint("esc", "bots"), sep, ...hint("^x", "stop"), sep, ...hint("^c", "quit"));
-  }
-
-  function gridCell(b: Bot) {
-    const t = th();
-    const i = bots.indexOf(b);
-    const cell = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0, width: CELL_W, alignItems: "flex-start" });
-    cell.add(text({ content: bigAvatar(b.id, b.color), width: BIG_W, height: BIG_H, wrapMode: "none" }));
-    const isOpen = b === open;
-    const name = truncate((b.unread ? "• " : "") + b.name, BIG_W);
-    const picked = focus === "side" && i === cursor;
-    const label = picked ? bg(blend(surface(), t.info, 0.45))(fg(t.fg)(name)) : isOpen ? bold(fg(t.fg)(name)) : fg(t.fgMuted)(name);
-    cell.add(text({ content: styled(label), wrapMode: "none" }));
-    cell.onMouseDown = () => openBot(b);
-    return cell;
+        ? styled(...hint("↑↓", "move"), sep(), ...hint("enter", "open"), sep(), ...hint("p", "pin"), sep(), ...hint("tab", "chat"))
+        : styled(...hint("alt+1-9", "open"), sep(), ...hint("esc", "list"), sep(), ...hint("^c", "quit"));
   }
 
   function listRow(b: Bot, i: number, width: number) {
@@ -197,30 +203,24 @@ export async function runBots(opts: BotsOptions = {}) {
     const row = new BoxRenderable(renderer, {
       flexDirection: "row",
       flexShrink: 0,
-      backgroundColor: picked ? blend(surface(), t.info, 0.25) : isOpen ? blend(surface(), t.fg, 0.08) : "transparent",
+      backgroundColor: picked ? blend(surface(), t.info, 0.25) : isOpen ? blend(surface(), t.fg, 0.07) : "transparent",
     });
-    row.add(text({ content: miniAvatar(b.color), width: MINI_W, height: 2, wrapMode: "none" }));
+    // The open bot gets a bar in its color; the first nine get their alt+number.
+    const bar = isOpen ? fg(b.color)("▌") : " ";
+    const num = i < 9 ? fg(isOpen ? t.fgSubtle : t.fgDim)(String(i + 1)) : " ";
+    row.add(line({ content: styled(bar, num, "\n", " "), width: 2, height: 2, wrapMode: "none" }));
+    row.add(text({ content: miniAvatar(b.color), width: MINI_W, height: 2, wrapMode: "none", marginLeft: 1 }));
     const last = b.messages.at(-1);
     const time = last ? shortTime(last.ts) : "";
-    const room = Math.max(4, width - MINI_W - 1);
-    const badge = b.unread ? ` ●` : "";
-    const nameRoom = Math.max(1, room - time.length - badge.length - 1);
-    const name = truncate(b.name, nameRoom);
+    const room = Math.max(4, width - MINI_W - 4);
+    const badge = b.unread ? " ●" : "";
+    const name = truncate(b.name, Math.max(1, room - time.length - badge.length - 1));
     const pad = " ".repeat(Math.max(1, room - name.length - time.length - badge.length));
     const busy = activity.has(b.id);
-    const line2 = busy ? `${SPINNER[frame % SPINNER.length]} ${activity.get(b.id) || "writing"}…` : last ? preview(last.role === "user" ? `You: ${last.text}` : last.text) : "No messages yet";
-    const col = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1, marginLeft: 1 });
-    col.add(
-      text({
-        content: styled(
-          isOpen || b.unread ? bold(fg(t.fg)(name)) : fg(t.fgSubtle)(name),
-          fg(t.fgDim)(pad + time),
-          fg(t.info)(badge),
-        ),
-        wrapMode: "none",
-      }),
-    );
-    col.add(text({ content: styled(fg(busy ? t.info : b.unread ? t.fgSubtle : t.fgDim)(truncate(line2, room))), wrapMode: "none" }));
+    const sub = busy ? `${SPINNER[frame % SPINNER.length]} ${activity.get(b.id) || "writing"}…` : last ? preview(last.role === "user" ? `You: ${last.text}` : last.text) : b.about;
+    const col = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1, flexShrink: 1, marginLeft: 1 });
+    col.add(line({ content: styled(isOpen || b.unread ? bold(fg(t.fg)(name)) : fg(t.fgSubtle)(name), fg(t.fgDim)(pad + time), fg(t.info)(badge)) }));
+    col.add(line({ content: styled(fg(busy ? t.info : b.unread ? t.fgSubtle : t.fgDim)(truncate(sub, room))) }));
     row.add(col);
     row.onMouseDown = () => openBot(b);
     return row;
@@ -233,15 +233,13 @@ export async function runBots(opts: BotsOptions = {}) {
 
   function drawHeader() {
     const t = th();
-    headerAvatar.content = bigAvatar(open.id, open.color);
-    headerName.content = styled(bold(fg(open.color)(open.name)), fg(t.fgDim)(`  ${open.group}`));
-    headerAbout.content = styled(fg(t.fgMuted)(open.about));
+    headerAvatar.content = miniAvatar(open.color);
+    headerName.content = styled(bold(fg(t.fg)(open.name)), fg(t.fgDim)(`  ${open.group}`));
     const busy = activity.get(open.id);
-    headerStatus.content =
-      busy !== undefined
-        ? styled(fg(t.info)(`${SPINNER[frame % SPINNER.length]} ${busy || "writing"}…`))
-        : styled(fg(t.fgDim)(`${open.messages.length} messages · tools ${open.allowTools ? "allowed" : "declined"}`));
-    rule.content = styled(fg(t.separator)("─".repeat(Math.max(1, (main.width || 80) - 4))));
+    headerAbout.content =
+      busy !== undefined ? styled(fg(t.info)(`${SPINNER[frame % SPINNER.length]} ${busy || "writing"}…`)) : styled(fg(t.fgMuted)(open.about));
+    headerModel.content = styled(fg(t.fgDim)("model "), bold(fg(t.fg)(runner.modelLabel(open))), fg(t.fgDim)("  ^l"));
+    rule.content = styled(fg(t.separator)("─".repeat(Math.max(1, renderer.width - (side.width || 36) - 4))));
   }
 
   function markdown(content: string, streaming: boolean) {
@@ -277,7 +275,7 @@ export async function runBots(opts: BotsOptions = {}) {
       return { box, md: null };
     }
     if (m.role === "notice") {
-      return { box: text({ content: styled(fg(t.warning)(m.text)), wrapMode: "word" }), md: null };
+      return { box: text({ content: styled(fg(t.fgDim)(m.text)), wrapMode: "word", alignSelf: "center" }), md: null };
     }
     const box = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0 });
     box.add(text({ content: styled(bold(fg(open.color)(open.name)), fg(t.fgDim)("  " + shortTime(m.ts))) }));
@@ -296,13 +294,12 @@ export async function runBots(opts: BotsOptions = {}) {
       messages.add(box);
       if (streaming) replyNode = md;
     });
-    if (!open.messages.length) messages.add(text({ content: styled(fg(th().fgDim)(`Say hello to ${open.name}.`)) }));
+    if (!open.messages.length) messages.add(text({ content: styled(fg(th().fgDim)(`Ask ${open.name} anything about its domain.`)) }));
     scroll.scrollTo(Infinity);
   }
 
   function append(m: BotMessage, streaming = false) {
-    if (!open.messages.length || messages.getChildren().length === 0) return drawMessages();
-    if (open.messages.length === 1) clearChildren(messages);
+    if (open.messages.length <= 1) return drawMessages();
     const { box, md } = messageNode(m, streaming);
     messages.add(box);
     if (streaming) replyNode = md;
@@ -311,13 +308,41 @@ export async function runBots(opts: BotsOptions = {}) {
 
   function drawComposer() {
     const t = th();
-    const on = focus === "composer";
-    composer.borderColor = on ? t.info : t.separator;
+    composer.borderColor = focus === "composer" ? open.color : t.separator;
     composer.bottomTitle = activity.has(open.id) ? " ^x stop · enter send · ^j new line " : " enter send · ^j new line ";
     input.placeholder = `Message ${open.name}`;
     input.placeholderColor = t.fgDim;
     input.textColor = t.fg;
     side.borderColor = t.separator;
+  }
+
+  /** The status line: what shapes the open bot's answers, or a passing message. */
+  function drawStatus() {
+    const t = th();
+    if (flashText) {
+      status.content = styled(fg(flashTone === "error" ? t.error : t.fgMuted)(flashText));
+      return;
+    }
+    const given = runner.knowledge.get(open.id);
+    const k = given ?? onDisk.get(open.id);
+    const session = !open.sessionId ? "new" : runner.running(open) ? "live" : "saved";
+    const label = (s: string) => fg(t.fgDim)(s + " ");
+    const value = (s: string) => fg(t.fgSubtle)(s);
+    status.content = styled(
+      label("knowledge"),
+      ...(k && !k.files.length
+        ? [value("none"), fg(t.fgDim)(` add files to ${tilde(knowledgeDir(open.id))}`)]
+        : [value(k ? describeKnowledge(k) : "…"), fg(t.fgDim)(given ? " in session" : "")]),
+      sep(),
+      label("session"),
+      value(session),
+      fg(t.fgDim)(" ^n new"),
+      sep(),
+      label("tools"),
+      value(open.allowTools ? "allowed" : "declined"),
+      sep(),
+      ...hint("^k", "bots"),
+    );
   }
 
   function drawTicker() {
@@ -329,8 +354,6 @@ export async function runBots(opts: BotsOptions = {}) {
     const below = scroll.scrollHeight - vp - scroll.scrollTop;
     jump.visible = below > 1;
     if (jump.visible) jump.content = styled(fg(t.fgDim)(`↓ ${Math.round(below)} more lines · ctrl+end to jump down`));
-    flash.content = flashText ? styled(fg(t.fgMuted)(flashText)) : "";
-    flash.visible = !!flashText;
   }
 
   function drawAll() {
@@ -338,17 +361,19 @@ export async function runBots(opts: BotsOptions = {}) {
     drawSide();
     drawHeader();
     drawComposer();
+    drawStatus();
     drawTicker();
   }
 
-  function say(message: string, ms = 2000) {
+  function say(message: string, ms = 2500, tone: "dim" | "error" = "dim") {
     flashText = message;
+    flashTone = tone;
     clearTimeout(flashTimer);
     flashTimer = setTimeout(() => {
       flashText = "";
-      drawTicker();
+      if (!closed) drawStatus();
     }, ms);
-    drawTicker();
+    drawStatus();
   }
 
   // ---- actions ------------------------------------------------------------------------
@@ -364,6 +389,11 @@ export async function runBots(opts: BotsOptions = {}) {
     if (focusComposer) setFocus("composer");
     if (changed) drawMessages();
     drawAll();
+    // Count its knowledge files again: they may have changed since.
+    void loadKnowledge(b).then((k) => {
+      onDisk.set(b.id, k);
+      if (b === open && !closed) drawStatus();
+    });
   }
 
   function setFocus(f: typeof focus) {
@@ -373,10 +403,73 @@ export async function runBots(opts: BotsOptions = {}) {
     drawAll();
   }
 
+  async function openSwitcher() {
+    const value = await menus.open({
+      title: "Jump to a bot",
+      options: bots.map((b, i) => ({
+        label: b.name,
+        value: b.id,
+        hint: `${b.unread ? "● " : ""}${b.group}${i < 9 ? `  alt+${i + 1}` : ""}`,
+      })),
+      initial: bots.indexOf(open),
+      filterable: true,
+      placeholder: "Type a bot or team",
+    });
+    const b = value && bots.find((x) => x.id === value);
+    if (b) openBot(b);
+  }
+
+  async function pickModel() {
+    const bot = open;
+    let models = runner.models(bot);
+    if (!models) {
+      say(`Starting ${bot.name}'s agent to list its models…`, 10_000);
+      try {
+        await runner.ensure(bot);
+      } catch (err) {
+        return say(`Could not start the agent: ${errorText(err)}`, 5000, "error");
+      }
+      models = runner.models(bot);
+      say("", 1);
+    }
+    if (!models) return say("This agent does not offer a choice of model", 3000, "error");
+    const value = await menus.open({
+      title: `Model for ${bot.name}`,
+      options: models.list.map((c) => ({ label: c.name, value: c.value, hint: c.value === models.current ? "✓" : undefined })),
+      initial: models.list.findIndex((c) => c.value === models.current),
+      filterable: true,
+      placeholder: "Choose a model",
+    });
+    if (!value) return;
+    try {
+      await runner.setModel(bot, value);
+      void saveBot(bot);
+      say(`${bot.name} now uses ${runner.modelLabel(bot)}`);
+    } catch (err) {
+      say(`Could not switch models: ${errorText(err)}`, 5000, "error");
+    }
+  }
+
+  async function newSession() {
+    const bot = open;
+    if (runner.busy.has(bot.id)) return say(`${bot.name} is still answering: ^x to stop it first`);
+    try {
+      await runner.newSession(bot);
+    } catch (err) {
+      return say(`Could not start a new session: ${errorText(err)}`, 5000, "error");
+    }
+    const n: BotMessage = { role: "notice", text: "── new session: instructions and knowledge are read again with the next message ──", ts: Date.now() };
+    bot.messages.push(n);
+    if (bot === open) append(n);
+    void saveBot(bot);
+    drawAll();
+  }
+
   const runner = new BotRunner({
     onChunk(b, chunk) {
+      if (closed) return;
       let last = b.messages.at(-1);
-      if (!last || last.role !== "bot" || !activity.has(b.id) || !replying.has(b.id)) {
+      if (!replying.has(b.id) || !last || last.role !== "bot") {
         last = { role: "bot", text: "", ts: Date.now() };
         b.messages.push(last);
         replying.add(b.id);
@@ -391,11 +484,13 @@ export async function runBots(opts: BotsOptions = {}) {
       drawTicker();
     },
     onActivity(b, what) {
+      if (closed) return;
       activity.set(b.id, what);
       if (b === open) drawHeader();
       drawTicker();
     },
     onDone(b, error) {
+      if (closed) return;
       activity.delete(b.id);
       replying.delete(b.id);
       if (error) {
@@ -410,9 +505,13 @@ export async function runBots(opts: BotsOptions = {}) {
       }
       if (b !== open) b.unread++;
       void saveBot(b);
-      bots = sortBots(bots);
-      cursor = bots.indexOf(open);
       drawAll();
+    },
+    onInfo(b) {
+      if (b === open && !closed) {
+        drawHeader();
+        drawStatus();
+      }
     },
   });
   /** Bots whose reply to the current message has started. */
@@ -427,16 +526,16 @@ export async function runBots(opts: BotsOptions = {}) {
     open.messages.push(m);
     append(m);
     void saveBot(open);
-    bots = sortBots(bots);
-    cursor = bots.indexOf(open);
     void runner.send(open, value);
     drawAll();
   }
   input.onSubmit = () => send();
 
   function quit() {
+    closed = true;
     runner.stopAll();
     clearInterval(ticker);
+    clearTimeout(flashTimer);
     renderer.destroy();
     if (!opts.renderer) process.exit(0);
   }
@@ -444,6 +543,10 @@ export async function runBots(opts: BotsOptions = {}) {
   // ---- keys ---------------------------------------------------------------------------
 
   function onKey(key: KeyEvent) {
+    if (menus.active) {
+      key.preventDefault();
+      return menus.handleKey(key);
+    }
     if (key.ctrl && key.name === "c") {
       key.preventDefault();
       if (input.plainText && focus === "composer") return input.setText("");
@@ -451,13 +554,26 @@ export async function runBots(opts: BotsOptions = {}) {
       lastCtrlC = Date.now();
       return say("Press ctrl+c again to quit", 1500);
     }
-    if (key.ctrl && key.name === "x") {
+    // alt+1…9 opens a bot from anywhere.
+    if (key.meta && /^[1-9]$/.test(key.name)) {
       key.preventDefault();
-      if (runner.busy.has(open.id)) {
+      const b = bots[Number(key.name) - 1];
+      if (b) openBot(b, focus === "composer");
+      return;
+    }
+    const bound: Record<string, () => unknown> = {
+      k: openSwitcher,
+      l: pickModel,
+      n: newSession,
+      x: () => {
+        if (!runner.busy.has(open.id)) return;
         runner.cancel(open);
         say(`Stopped ${open.name}`);
-      }
-      return;
+      },
+    };
+    if (key.ctrl && bound[key.name]) {
+      key.preventDefault();
+      return void bound[key.name]!();
     }
     if (key.name === "tab") {
       key.preventDefault();
@@ -483,7 +599,7 @@ export async function runBots(opts: BotsOptions = {}) {
       return;
     }
 
-    // The sidebar has the keys.
+    // The list has the keys.
     key.preventDefault();
     const move = (d: number) => {
       cursor = (cursor + d + bots.length) % bots.length;
@@ -491,13 +607,17 @@ export async function runBots(opts: BotsOptions = {}) {
     };
     if (key.name === "up" || key.name === "k") return move(-1);
     if (key.name === "down" || key.name === "j") return move(1);
+    if (/^[1-9]$/.test(key.name) && bots[Number(key.name) - 1]) return openBot(bots[Number(key.name) - 1]!);
     if (key.name === "return" || key.name === "right" || key.name === "l") return openBot(bots[cursor]!);
     if (key.name === "escape") return setFocus("composer");
-    if (key.name === "s") {
+    if (key.name === "p" || key.name === "s") {
       const b = bots[cursor]!;
       b.starred = !b.starred;
       void saveBot(b);
-      return drawSide();
+      bots = sortBots(bots);
+      cursor = bots.indexOf(b);
+      say(b.starred ? `Pinned ${b.name}` : `Unpinned ${b.name}`);
+      return drawAll();
     }
   }
   renderer.keyInput.on("keypress", onKey);
@@ -515,7 +635,7 @@ export async function runBots(opts: BotsOptions = {}) {
   openBot(open);
   drawMessages();
   drawAll();
-  say(`Bots live in ${botsDir()}: edit a file there to change one`, 4000);
+  say(`Add files to ${tilde(knowledgeDir(open.id))} to teach ${open.name} your team's docs`, 5000);
 
   return {
     renderer,

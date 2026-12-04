@@ -61,18 +61,23 @@ Use `Ctrl+P` to browse btr and agent commands. Common slash commands include `/n
 
 ## Bots
 
-`btr bots` opens a two-pane chat with a set of bots. Each bot is its own agent session with its own instructions, so you can keep a research bot, a shopping bot and a writing bot side by side. The sidebar shows starred bots as pixel avatars, then every bot grouped by section with its latest message, time and unread mark; the right pane is the open bot's conversation with a composer below it.
+`btr bots` opens a two-pane chat with one bot per team you work with: Analytics, Product, Engineering, Platform, Sales, Marketing and Support. Each bot is its own agent session with domain instructions, its own knowledge files and its own model. The left pane lists the bots by section (pinned first) with a number, the latest message and an unread mark; the right pane is the open bot's conversation, with its model in the header and its knowledge, session and tool settings under the composer.
 
 | Key | Action |
 | --- | --- |
+| `Alt+1`…`Alt+9` | Open a bot by its number, from anywhere |
+| `Ctrl+K` | Search the bots by name or team |
+| `Ctrl+L` | Pick the open bot's model (saved with the bot) |
+| `Ctrl+N` | Start the bot over in a new session, re-reading its instructions and knowledge |
 | `Enter`, `Ctrl+J` | Send / insert a newline |
 | `Esc`, `Tab` | Move between the composer and the bot list |
-| `↑` / `↓` or `j` / `k`, `Enter` | Pick a bot, open it |
-| `s` | Star or unstar the picked bot |
+| `↑` / `↓`, `1`…`9`, `Enter`, `p` | In the list: move, open, pin or unpin |
 | `Ctrl+X` | Stop the open bot's reply |
 | `PgUp` / `PgDn`, `Ctrl+End` | Scroll, jump to the latest message |
 
-Bots are saved as JSON files in `~/.btr/bots`, one per bot, with their messages. A first run creates six starter bots; edit a file to change a bot's `name`, `group`, `color`, `instructions` or `starred`, or copy one to add a bot. The instructions and the latest messages are sent at the start of each agent session, and a bot's session is reloaded on the next run when the agent supports it. Tool calls are declined unless the bot has `"allowTools": true`. Each bot's agent runs in its own folder under `~/.btr/bots/workspaces`.
+**Teaching a bot your domain.** Drop text files (Markdown, CSV, SQL, JSON, YAML, text) into `~/.btr/bots/knowledge/<bot>/`: glossaries, metric definitions, table and event schemas, OKRs, past analyses. To share a folder that already exists, such as a docs checkout or a dbt project, list it in the bot's `"knowledge"` field. A new session sends the files (up to 64 KB each, 256 KB in all) ahead of the first message; press `Ctrl+N` after changing them.
+
+**Bot files.** Each bot is `~/.btr/bots/<id>.json`, with its messages. Edit `name`, `group`, `color`, `about`, `instructions`, `knowledge`, `model` or `starred`, or copy a file to add a bot. A bot's session is reloaded on the next run when the agent supports it. Tool calls are declined unless the bot has `"allowTools": true`. Each bot's agent runs in its own folder under `~/.btr/bots/workspaces`.
 
 ## Appearance
 

@@ -72,7 +72,8 @@ export function createChrome(app: App) {
     if (text)
       toastTimer = setTimeout(() => {
         toast = null;
-        drawStatus();
+        // The interface may have closed meanwhile.
+        if (!renderer.isDestroyed) drawStatus();
       }, ms);
     drawStatus();
   }

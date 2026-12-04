@@ -10,7 +10,7 @@ import { createTestRenderer } from "@opentui/core/testing";
 import type { Bot } from "../src/bots/store";
 
 // Settings and bots are found under BTR_HOME when the modules load, so they load after it is set.
-const load = async () => ({ ...(await import("../src/bots/runner")), ...(await import("../src/bots/sprite")), ...(await import("../src/bots/store")) });
+const load = async () => ({ ...(await import("../src/bots/runner")), ...(await import("../src/bots/sprite")), ...(await import("../src/bots/store")), ...(await import("../src/bots/knowledge")) });
 
 const TIMEOUT = 20_000;
 let setup: Awaited<ReturnType<typeof createTestRenderer>>;
@@ -29,7 +29,7 @@ beforeAll(async () => {
 
 afterAll(() => app?.quit());
 
-async function screenUntil(pred: (screen: string) => boolean, ms = 10_000) {
+async function screenUntil(pred: (screen: string) => boolean, ms = 4_000) {
   const end = Date.now() + ms;
   let screen = "";
   while (Date.now() < end) {
@@ -41,12 +41,14 @@ async function screenUntil(pred: (screen: string) => boolean, ms = 10_000) {
   throw new Error(`the screen never matched:\n${screen}`);
 }
 
-test("opens on the first bot, with the sidebar grouped and the defaults saved", async () => {
-  const screen = await screenUntil((s) => s.includes("btr bots") && s.includes("Message "));
-  for (const section of ["PERSONAL", "RESEARCH", "WRITING", "CODING"]) expect(screen).toContain(section);
-  expect(screen).toMatch(/\d+ unread/);
+test("opens on the first bot, with team bots grouped, the model shown and the defaults saved", async () => {
+  const screen = await screenUntil((s) => s.includes("Jump to a bot") && s.includes("Message Analytics"));
+  for (const section of ["PINNED", "PRODUCT & TECH", "GO-TO-MARKET", "CUSTOMER"]) expect(screen).toContain(section);
+  for (const name of ["Product", "Engineering", "Platform", "Sales", "Marketing", "Support"]) expect(screen).toContain(name);
+  expect(screen).toContain("model agent default");
   expect(screen).toContain("enter send");
-  expect(await Bun.file(join(home, "bots", "scout.json")).exists()).toBe(true);
+  expect(await Bun.file(join(home, "bots", "sales.json")).exists()).toBe(true);
+  expect(await Bun.file(join(home, "bots", "knowledge", "sales", "README.md")).exists()).toBe(true);
 });
 
 test(
@@ -61,6 +63,50 @@ test(
     const saved = await Bun.file(join(home, "bots", `${bot.id}.json`)).json();
     expect(saved.messages.at(-1).text).toContain("quick one");
     expect(saved.sessionId).toBeTruthy();
+    // Once the agent runs, the header names its model.
+    await screenUntil((s) => s.includes("model Auto"));
+  },
+  TIMEOUT,
+);
+
+test(
+  "ctrl+l picks the open bot's model and saves it",
+  async () => {
+    const bot = app.open;
+    setup.mockInput.pressKey("l", { ctrl: true });
+    await screenUntil((s) => s.includes(`Model for ${bot.name}`));
+    await setup.mockInput.typeText("sonnet");
+    setup.mockInput.pressEnter();
+    await screenUntil((s) => s.includes("model Sonnet 5"));
+    expect(bot.model).toBe("Sonnet 5");
+  },
+  TIMEOUT,
+);
+
+test("ctrl+k jumps to a bot by name, alt+number by position", async () => {
+  setup.mockInput.pressKey("k", { ctrl: true });
+  await screenUntil((s) => s.includes("Type a bot or team"));
+  await setup.mockInput.typeText("support");
+  setup.mockInput.pressEnter();
+  await screenUntil((s) => s.includes("Message Support"));
+  expect(app.open.id).toBe("support");
+  setup.mockInput.pressKey("1", { meta: true });
+  await screenUntil(() => app.open === app.bots[0]);
+});
+
+test(
+  "a new session reads the bot's knowledge files",
+  async () => {
+    const { knowledgeDir } = await load();
+    const bot = app.open;
+    await Bun.write(join(knowledgeDir(bot.id), "metrics.md"), "# Metrics\nNRR = (start ARR + expansion - contraction - churn) / start ARR\n");
+    setup.mockInput.pressKey("n", { ctrl: true });
+    await screenUntil((s) => s.includes("new session"));
+    await setup.mockInput.typeText("quick question about NRR");
+    setup.mockInput.pressEnter();
+    const screen = await screenUntil((s) => s.includes("1 file") && s.includes("in session") && !app.runner.busy.size);
+    expect(app.runner.knowledge.get(bot.id)?.files.map((f) => f.name)).toEqual(["metrics.md"]);
+    expect(screen).toContain("knowledge 1 file");
   },
   TIMEOUT,
 );
@@ -85,8 +131,8 @@ test("sprites are 12×12 and stable per id", async () => {
   expect(spriteFor("scout")).toEqual(a);
 });
 
-test("helpers: times, previews, sort order and the first prompt", async () => {
-  const { shortTime, preview, sortBots, firstPrompt } = await load();
+test("helpers: times, previews, sort order, knowledge and the first prompt", async () => {
+  const { shortTime, preview, sortBots, firstPrompt, knowledgeBlock, describeKnowledge } = await load();
   const now = new Date("2026-12-04T15:00:00").getTime();
   expect(shortTime(new Date("2026-12-04T09:47:00").getTime(), now)).toBe("9:47 AM");
   expect(shortTime(new Date("2026-12-02T09:00:00").getTime(), now)).toBe("Wed");
@@ -94,13 +140,18 @@ test("helpers: times, previews, sort order and the first prompt", async () => {
   expect(preview("**Bold** and [a link](http://x)\n\n- item")).toBe("Bold and a link - item");
 
   const mk = (id: string, group: string, ts: number): Bot => ({
-    id, name: id, group, color: "#ffffff", about: "", instructions: "", starred: false, allowTools: false, unread: 0,
+    id, name: id, group, color: "#ffffff", about: "", instructions: "", knowledge: [], model: "", starred: false, allowTools: false, unread: 0,
     messages: [{ role: "bot", text: "hi", ts }],
   });
-  expect(sortBots([mk("a", "Other", 3), mk("b", "Research", 1), mk("c", "Personal", 1), mk("d", "Personal", 2)]).map((b) => b.id)).toEqual(["d", "c", "b", "a"]);
+  const pinned = mk("z", "Customer", 1);
+  pinned.starred = true;
+  expect(sortBots([mk("a", "Other", 3), mk("s", "Go-to-market", 1), mk("p", "Product & Tech", 1), mk("e", "Product & Tech", 2), pinned]).map((b) => b.id)).toEqual(["z", "e", "p", "s", "a"]);
 
   const b = mk("x", "Personal", 1);
   b.instructions = "Be brief.";
   b.messages.push({ role: "user", text: "hello", ts: 2 });
   expect(firstPrompt(b, "hello")).toBe("<instructions>\nBe brief.\n</instructions>\n\nhello");
+  const k = { files: [{ name: "glossary.md", path: "/x/glossary.md", text: "ARR: annual recurring revenue", bytes: 2048, truncated: false }], bytes: 2048, skipped: [] };
+  expect(describeKnowledge(k)).toBe("1 file · 2 KB");
+  expect(firstPrompt(b, "hello", knowledgeBlock(k))).toContain('<document name="glossary.md">\nARR: annual recurring revenue\n</document>');
 });
