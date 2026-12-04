@@ -18,6 +18,7 @@ bun src/main.ts
 
 ```text
 btr [options] [prompt]
+btr bots
 
   -p, --print            Print a reply and exit (reads stdin when piped)
   -c, --continue         Continue the latest conversation in this directory
@@ -57,6 +58,21 @@ A new or cleared session opens on a dashboard: common actions with their shortcu
 During a turn, tool output and thinking stay compact; click an entry or press `Ctrl+D` to expand details. Finished turns fold into a summary with edited-file counts. Permission requests offer numbered choices, `a` to allow, `s` to allow for the session, and `d` to deny. The status line shows the model, permissions, mode, and context usage; the optional sidebar shows session details and changed files.
 
 Use `Ctrl+P` to browse btr and agent commands. Common slash commands include `/new`, `/resume`, `/model`, `/mode`, `/permissions`, `/status`, `/copy`, `/export`, `/diff`, `/find`, `/wrap`, and `/theme`. Agent commands such as `/compact` and `/init` are passed through.
+
+## Bots
+
+`btr bots` opens a two-pane chat with a set of bots. Each bot is its own agent session with its own instructions, so you can keep a research bot, a shopping bot and a writing bot side by side. The sidebar shows starred bots as pixel avatars, then every bot grouped by section with its latest message, time and unread mark; the right pane is the open bot's conversation with a composer below it.
+
+| Key | Action |
+| --- | --- |
+| `Enter`, `Ctrl+J` | Send / insert a newline |
+| `Esc`, `Tab` | Move between the composer and the bot list |
+| `↑` / `↓` or `j` / `k`, `Enter` | Pick a bot, open it |
+| `s` | Star or unstar the picked bot |
+| `Ctrl+X` | Stop the open bot's reply |
+| `PgUp` / `PgDn`, `Ctrl+End` | Scroll, jump to the latest message |
+
+Bots are saved as JSON files in `~/.btr/bots`, one per bot, with their messages. A first run creates six starter bots; edit a file to change a bot's `name`, `group`, `color`, `instructions` or `starred`, or copy one to add a bot. The instructions and the latest messages are sent at the start of each agent session, and a bot's session is reloaded on the next run when the agent supports it. Tool calls are declined unless the bot has `"allowTools": true`. Each bot's agent runs in its own folder under `~/.btr/bots/workspaces`.
 
 ## Appearance
 

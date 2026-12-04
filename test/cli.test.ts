@@ -26,3 +26,9 @@ test("help and version, and mistakes", () => {
   expect(() => parseArgs(["--nope"])).toThrow(UsageError);
   expect(() => parseArgs(["--model"])).toThrow("--model needs a value");
 });
+
+test("btr bots opens the bots; more words make it a prompt", () => {
+  expect(parseArgs(["bots"]).action).toBe("bots");
+  expect(parseArgs(["bots", "are", "fun"])).toMatchObject({ action: "run", prompt: "bots are fun" });
+  expect(parseArgs(["-p", "bots"])).toMatchObject({ action: "run", print: true, prompt: "bots" });
+});
